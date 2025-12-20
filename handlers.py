@@ -72,6 +72,15 @@ def register_handlers(client):
             )
             return
 
+        # Check if user already committed today
+        today_commits = await db.get_today_commits(user["id"])
+        if today_commits:
+            await event.respond(
+                "You've already submitted a commit today.\n"
+                "Come back tomorrow to submit your next progress update!"
+            )
+            return
+
         # Send "thinking" message
         thinking_msg = await event.respond("Evaluating your commit...")
 
@@ -79,11 +88,18 @@ def register_handlers(client):
         recent_commits = await db.get_recent_commits(user["id"], days=7)
 
         # Evaluate with Gemini
-        result = await gemini_client.evaluate_commit(
-            mission=user["mission_statement"],
-            recent_commits=recent_commits,
-            today_commit=commit_text,
-        )
+        try:
+            result = await gemini_client.evaluate_commit(
+                mission=user["mission_statement"],
+                recent_commits=recent_commits,
+                today_commit=commit_text,
+            )
+        except Exception:
+            await thinking_msg.delete()
+            await event.respond(
+                "Failed to evaluate your commit. Please try again later."
+            )
+            return
 
         # Save commit
         await db.add_commit(
@@ -127,28 +143,22 @@ def register_handlers(client):
             )
             return
 
-        # Calculate average score for today
-        scores = [c["score"] for c in today_commits if c["score"] is not None]
-        avg_score = sum(scores) / len(scores) if scores else 0
-        best_score = max(scores) if scores else 0
-
-        score_pct = int(best_score * 100)
+        commit = today_commits[0]
+        score = commit["score"] or 0
+        score_pct = int(score * 100)
         score_bar = "█" * (score_pct // 10) + "░" * (10 - score_pct // 10)
 
-        response = (
+        content_preview = commit["content"][:50]
+        if len(commit["content"]) > 50:
+            content_preview += "..."
+
+        await event.respond(
             f"Today's Progress\n"
             f"{'─' * 20}\n"
-            f"Commits: {len(today_commits)}\n"
-            f"Best Score: {best_score:.2f} ({score_pct}%)\n"
-            f"[{score_bar}]\n"
+            f"Score: {score:.2f} ({score_pct}%)\n"
+            f"[{score_bar}]\n\n"
+            f"Commit: \"{content_preview}\""
         )
-
-        if len(today_commits) > 1:
-            response += f"Average: {avg_score:.2f}\n"
-
-        response += f"\nLatest: \"{today_commits[0]['content'][:50]}...\""
-
-        await event.respond(response)
 
     @client.on(events.NewMessage(pattern=r'^/leaderboard$'))
     async def leaderboard_handler(event):
