@@ -6,13 +6,7 @@ from config import GEMINI_API_KEY, SCORING_RUBRIC
 # Configure Gemini
 genai.configure(api_key=GEMINI_API_KEY)
 
-
-for model in genai.list_models():
-    print(f"Model: {model.name}")
-    print(f"  Supported methods: {model.supported_generation_methods}")
-    print()
-
-# Gemini 1.5 Flash (fast and cost-effective)
+# Gemini 2.5 Flash (fast and cost-effective)
 model = genai.GenerativeModel("models/gemini-2.5-flash-lite")
 
 

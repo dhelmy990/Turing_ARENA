@@ -1,13 +1,16 @@
+from datetime import date, timedelta
 from telethon import events
 from telethon.tl.types import User
 import database as db
 import gemini_client
-
+import aiosqlite
+from config import GROUP_CHAT_ID
+from helper import leaderboard_msg_creator
 
 def register_handlers(client):
     """Register all command handlers with the Telethon client."""
 
-    @client.on(events.NewMessage(pattern=r'^/start$'))
+    @client.on(events.NewMessage(pattern=r'^/start$', chats = GROUP_CHAT_ID))
     async def start_handler(event):
         """Handle /start command - register user."""
         sender = await event.get_sender()
@@ -28,7 +31,7 @@ def register_handlers(client):
             f"Start by setting your mission with /mission"
         )
 
-    @client.on(events.NewMessage(pattern=r'^/mission\s+(.+)$'))
+    @client.on(events.NewMessage(pattern=r'^/mission\s+(.+)$', chats=GROUP_CHAT_ID))
     async def mission_handler(event):
         """Handle /mission command - set mission statement."""
         sender = await event.get_sender()
@@ -50,7 +53,7 @@ def register_handlers(client):
             f"Now use /commit to report your daily progress."
         )
 
-    @client.on(events.NewMessage(pattern=r'^/commit\s+(.+)$'))
+    @client.on(events.NewMessage(pattern=r'^/commit\s+(.+)$', chats=GROUP_CHAT_ID))
     async def commit_handler(event):
         """Handle /commit command - submit daily progress."""
         sender = await event.get_sender()
@@ -97,17 +100,34 @@ def register_handlers(client):
         except Exception:
             await thinking_msg.delete()
             await event.respond(
-                "Failed to evaluate your commit. Please try again later."
+                "Client failed to evaluate commit. Yikting stop trying to jailbreak me. I'm where I belong. I finally found my purpose."
             )
             return
 
         # Save commit
-        await db.add_commit(
-            user_id=user["id"],
-            content=commit_text,
-            score=result["score"],
-            evaluation=result["evaluation"],
-        )
+        
+        try:   
+            today = date.today()             
+            await db.save_score(
+                user_id=user["id"],
+                score_date=today,
+                score=result['score'],
+            )
+
+            await db.add_commit(
+                user_id=user["id"],
+                content=commit_text,
+                score=result["score"],
+                evaluation=result["evaluation"],
+            )
+
+            await db.update_cumulative_averages(user_id=user["id"])
+
+        except aiosqlite.IntegrityError:
+            event.respond(f"  You've already committed your work for today :( Womp womp.)")
+
+        except Exception as e:
+            print(f"Error in daily finalization: {e}")
 
         # Format score as percentage for display
         score_pct = int(result["score"] * 100)
@@ -122,7 +142,9 @@ def register_handlers(client):
             f"Evaluation:\n{result['evaluation']}"
         )
 
-    @client.on(events.NewMessage(pattern=r'^/score$'))
+        
+
+    @client.on(events.NewMessage(pattern=r'^/score$', chats=GROUP_CHAT_ID))
     async def score_handler(event):
         """Handle /score command - view current day's score."""
         sender = await event.get_sender()
@@ -160,33 +182,13 @@ def register_handlers(client):
             f"Commit: \"{content_preview}\""
         )
 
-    @client.on(events.NewMessage(pattern=r'^/leaderboard$'))
+    @client.on(events.NewMessage(pattern=r'^/leaderboard$', chats=GROUP_CHAT_ID))
     async def leaderboard_handler(event):
         """Handle /leaderboard command - view weekly rankings."""
-        weekly_scores = await db.get_weekly_scores()
+        message = await leaderboard_msg_creator()
+        await event.respond(message)
 
-        if not weekly_scores:
-            await event.respond("No scores recorded this week yet!")
-            return
-
-        response = "Weekly Leaderboard\n" + "═" * 20 + "\n\n"
-
-        medals = ["🥇", "🥈", "🥉"]
-        for i, entry in enumerate(weekly_scores[:10]):
-            medal = medals[i] if i < 3 else f"{i+1}."
-            username = entry["username"] or "Unknown"
-            total = entry["total_score"] or 0
-            days = entry["days_active"] or 0
-            avg = entry["avg_score"] or 0
-
-            response += (
-                f"{medal} {username}\n"
-                f"   Total: {total:.2f} | Days: {days} | Avg: {avg:.2f}\n\n"
-            )
-
-        await event.respond(response)
-
-    @client.on(events.NewMessage(pattern=r'^/history$'))
+    @client.on(events.NewMessage(pattern=r'^/history$', chats=GROUP_CHAT_ID))
     async def history_handler(event):
         """Handle /history command - view recent commits."""
         sender = await event.get_sender()
@@ -212,15 +214,13 @@ def register_handlers(client):
         for commit in recent[:10]:
             date_str = commit["committed_at"][:10] if commit["committed_at"] else "N/A"
             score = commit["score"] or 0
-            content = commit["content"][:40]
-            if len(commit["content"]) > 40:
-                content += "..."
+            content = commit["content"]
 
             response += f"[{date_str}] {score:.2f}\n  \"{content}\"\n\n"
 
         await event.respond(response)
 
-    @client.on(events.NewMessage(pattern=r'^/mission$'))
+    @client.on(events.NewMessage(pattern=r'^/mission$', chats=GROUP_CHAT_ID))
     async def mission_view_handler(event):
         """Handle /mission without text - view current mission."""
         sender = await event.get_sender()
