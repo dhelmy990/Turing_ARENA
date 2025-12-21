@@ -8,25 +8,28 @@ This module provides:
 """
 
 import json
-import asyncio
-from typing import Optional, TypedDict, Annotated, Sequence
-from operator import add
+from typing import Optional
 from datetime import datetime
 
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.output_parsers import JsonOutputParser
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langgraph.graph import StateGraph, END
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import SystemMessage, HumanMessage
 
 from config import GEMINI_API_KEY, VECTOR_STORE_PATH, HUGGINGFACE_API_KEY
 import os
 
 # Set to True to disable vector store (faster startup, no model download)
 DISABLE_VECTOR_STORE = os.getenv("DISABLE_VECTOR_STORE", "false").lower() == "true"
+
+# Optional imports for vector store (may not be installed on Railway)
+HuggingFaceEmbeddings = None
+Chroma = None
+try:
+    from langchain_community.embeddings import HuggingFaceEmbeddings
+    from langchain_community.vectorstores import Chroma
+except ImportError:
+    print("Vector store dependencies not installed - vector store disabled")
+    DISABLE_VECTOR_STORE = True
 
 
 # ============================================
@@ -154,31 +157,9 @@ context_store = ContextVectorStore()
 # Multi-Prompt Evaluation Agent
 # ============================================
 
-class EvaluationState(TypedDict):
-    """State for the multi-prompt evaluation agent."""
-    mission: str
-    commit_content: str
-    recent_commits: list[dict]
-    relevant_context: list[str]
-    messages: Annotated[Sequence[BaseMessage], add]
-    heart_score: Optional[float]
-    heart_evaluation: Optional[str]
-    understanding_score: Optional[float]
-    understanding_evaluation: Optional[str]
-    progress_score: Optional[float]
-    progress_evaluation: Optional[str]
-    final_score: Optional[float]
-    final_evaluation: Optional[str]
-    current_stage: str
-    follow_up_question: Optional[str]
-    user_response: Optional[str]
-
-
 class MultiPromptEvaluationAgent:
     """
-    Agent that evaluates commits through multi-turn conversation.
-
-    Evaluates on 3 criteria:
+    Agent that evaluates commits on 3 criteria:
     1. Heart: Was the user's heart in their actions? Did they enjoy the work?
     2. Understanding: How thorough was their understanding?
     3. Progress: Was this real progress with tangible outcomes?
@@ -186,206 +167,6 @@ class MultiPromptEvaluationAgent:
 
     def __init__(self):
         self.llm = get_llm(temperature=0.2)
-        self.graph = self._build_graph()
-
-    def _build_graph(self) -> StateGraph:
-        """Build the evaluation workflow graph."""
-        workflow = StateGraph(EvaluationState)
-
-        # Add nodes
-        workflow.add_node("initialize", self._initialize_node)
-        workflow.add_node("evaluate_heart", self._evaluate_heart_node)
-        workflow.add_node("evaluate_understanding", self._evaluate_understanding_node)
-        workflow.add_node("evaluate_progress", self._evaluate_progress_node)
-        workflow.add_node("calculate_final", self._calculate_final_node)
-
-        # Add edges
-        workflow.set_entry_point("initialize")
-        workflow.add_edge("initialize", "evaluate_heart")
-        workflow.add_edge("evaluate_heart", "evaluate_understanding")
-        workflow.add_edge("evaluate_understanding", "evaluate_progress")
-        workflow.add_edge("evaluate_progress", "calculate_final")
-        workflow.add_edge("calculate_final", END)
-
-        return workflow.compile()
-
-    async def _initialize_node(self, state: EvaluationState) -> dict:
-        """Initialize the evaluation with context."""
-        # Format recent commits for context
-        history = []
-        for commit in state.get("recent_commits", [])[:5]:
-            score = commit.get("score", "N/A")
-            content = commit.get("content", "")[:100]
-            history.append(f"- Score {score}: {content}")
-
-        history_text = "\n".join(history) if history else "No recent commits"
-
-        system_message = f"""You are an accountability coach evaluating daily progress.
-
-MISSION STATEMENT:
-{state['mission']}
-
-RECENT PERFORMANCE:
-{history_text}
-
-RELEVANT CONTEXT FROM PAST:
-{chr(10).join(state.get('relevant_context', [])) or 'No additional context'}
-
-TODAY'S COMMIT:
-{state['commit_content']}
-
-You will evaluate this commit on 3 criteria. For each criterion, provide:
-1. A score from 0.00 to 1.00 (two decimal places)
-2. A brief evaluation (1-2 sentences)
-
-Respond in valid JSON format for each evaluation."""
-
-        return {
-            "messages": [SystemMessage(content=system_message)],
-            "current_stage": "initialized"
-        }
-
-    async def _evaluate_heart_node(self, state: EvaluationState) -> dict:
-        """Evaluate the 'heart' criterion."""
-        prompt = ChatPromptTemplate.from_messages([
-            MessagesPlaceholder(variable_name="messages"),
-            HumanMessage(content="""Evaluate HEART criterion:
-"Was the user's heart in their actions today? Did they enjoy the work?"
-
-Consider:
-- Does the commit show genuine enthusiasm or passion?
-- Is there evidence of intrinsic motivation vs. obligation?
-- Does the work seem meaningful to the user?
-
-Respond with JSON:
-{"score": 0.XX, "evaluation": "Brief explanation"}""")
-        ])
-
-        chain = prompt | self.llm
-        response = await chain.ainvoke({"messages": state["messages"]})
-
-        try:
-            result = self._parse_json_response(response.content)
-            score = max(0.0, min(1.0, float(result.get("score", 0.5))))
-            evaluation = result.get("evaluation", "Unable to evaluate heart criterion.")
-        except Exception:
-            score = 0.5
-            evaluation = "Error parsing heart evaluation."
-
-        return {
-            "heart_score": round(score, 2),
-            "heart_evaluation": evaluation,
-            "messages": [
-                HumanMessage(content="Evaluate heart criterion."),
-                AIMessage(content=f"Heart score: {score:.2f} - {evaluation}")
-            ],
-            "current_stage": "heart_evaluated"
-        }
-
-    async def _evaluate_understanding_node(self, state: EvaluationState) -> dict:
-        """Evaluate the 'understanding' criterion."""
-        prompt = ChatPromptTemplate.from_messages([
-            MessagesPlaceholder(variable_name="messages"),
-            HumanMessage(content="""Evaluate UNDERSTANDING criterion:
-"How thorough was their understanding? Evaluate the precision of what they learned."
-
-Consider:
-- Does the commit show deep comprehension or surface-level work?
-- Is there evidence of learning or skill development?
-- Can they articulate what they did with precision?
-
-Respond with JSON:
-{"score": 0.XX, "evaluation": "Brief explanation"}""")
-        ])
-
-        chain = prompt | self.llm
-        response = await chain.ainvoke({"messages": state["messages"]})
-
-        try:
-            result = self._parse_json_response(response.content)
-            score = max(0.0, min(1.0, float(result.get("score", 0.5))))
-            evaluation = result.get("evaluation", "Unable to evaluate understanding criterion.")
-        except Exception:
-            score = 0.5
-            evaluation = "Error parsing understanding evaluation."
-
-        return {
-            "understanding_score": round(score, 2),
-            "understanding_evaluation": evaluation,
-            "messages": [
-                HumanMessage(content="Evaluate understanding criterion."),
-                AIMessage(content=f"Understanding score: {score:.2f} - {evaluation}")
-            ],
-            "current_stage": "understanding_evaluated"
-        }
-
-    async def _evaluate_progress_node(self, state: EvaluationState) -> dict:
-        """Evaluate the 'progress' criterion."""
-        prompt = ChatPromptTemplate.from_messages([
-            MessagesPlaceholder(variable_name="messages"),
-            HumanMessage(content="""Evaluate PROGRESS criterion:
-"Was this real progress? What are the tangible outcomes for what they achieved?"
-
-Consider:
-- Are there concrete deliverables or measurable results?
-- Did they move closer to their mission goals?
-- Is there evidence of completed work vs. just activity?
-
-Respond with JSON:
-{"score": 0.XX, "evaluation": "Brief explanation"}""")
-        ])
-
-        chain = prompt | self.llm
-        response = await chain.ainvoke({"messages": state["messages"]})
-
-        try:
-            result = self._parse_json_response(response.content)
-            score = max(0.0, min(1.0, float(result.get("score", 0.5))))
-            evaluation = result.get("evaluation", "Unable to evaluate progress criterion.")
-        except Exception:
-            score = 0.5
-            evaluation = "Error parsing progress evaluation."
-
-        return {
-            "progress_score": round(score, 2),
-            "progress_evaluation": evaluation,
-            "messages": [
-                HumanMessage(content="Evaluate progress criterion."),
-                AIMessage(content=f"Progress score: {score:.2f} - {evaluation}")
-            ],
-            "current_stage": "progress_evaluated"
-        }
-
-    async def _calculate_final_node(self, state: EvaluationState) -> dict:
-        """Calculate final average score and generate summary evaluation."""
-        heart = state.get("heart_score", 0.5)
-        understanding = state.get("understanding_score", 0.5)
-        progress = state.get("progress_score", 0.5)
-
-        final_score = round((heart + understanding + progress) / 3, 2)
-
-        # Generate summary evaluation
-        prompt = ChatPromptTemplate.from_messages([
-            MessagesPlaceholder(variable_name="messages"),
-            HumanMessage(content=f"""Generate a brief summary evaluation (2-3 sentences) combining these assessments:
-
-Heart ({heart:.2f}): {state.get('heart_evaluation', 'N/A')}
-Understanding ({understanding:.2f}): {state.get('understanding_evaluation', 'N/A')}
-Progress ({progress:.2f}): {state.get('progress_evaluation', 'N/A')}
-
-Final Average Score: {final_score:.2f}
-
-Provide constructive feedback that acknowledges strengths and suggests improvements.""")
-        ])
-
-        chain = prompt | self.llm
-        response = await chain.ainvoke({"messages": state["messages"]})
-
-        return {
-            "final_score": final_score,
-            "final_evaluation": response.content,
-            "current_stage": "completed"
-        }
 
     def _parse_json_response(self, content: str) -> dict:
         """Parse JSON from LLM response, handling markdown code blocks."""
@@ -516,16 +297,6 @@ Write a 2-3 sentence summary that combines all assessments and provides construc
 # ============================================
 # Project Tracking Agent
 # ============================================
-
-class ProjectState(TypedDict):
-    """State for the project tracking agent."""
-    user_id: int
-    projects: list[dict]
-    total_time_invested: int
-    messages: Annotated[Sequence[BaseMessage], add]
-    analysis: Optional[str]
-    recommendations: Optional[list[str]]
-
 
 class ProjectTrackingAgent:
     """

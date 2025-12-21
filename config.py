@@ -16,6 +16,9 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # Gemini configuration
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
+# HuggingFace configuration (for embeddings)
+HUGGINGFACE_API_KEY = os.getenv("HUGGINGFACE_API_KEY", "")
+
 # Group chat ID (optional - bot works in any chat if not set)
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
 if GROUP_CHAT_ID:
@@ -26,6 +29,9 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 
 # Database configuration
 DATABASE_PATH = DATA_DIR / "accountability.db"
+
+# Vector store path (for HuggingFace embeddings)
+VECTOR_STORE_PATH = DATA_DIR / "vector_store"
 
 # Telethon session path (stored in data dir for persistence)
 SESSION_PATH = str(DATA_DIR / "accountability_bot")
