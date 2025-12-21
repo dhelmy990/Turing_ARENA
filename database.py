@@ -30,7 +30,16 @@ CREATE TABLE IF NOT EXISTS commits (
     score REAL,
     evaluation TEXT,
     committed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id)
+    -- Multi-prompt evaluation scores (3 criteria)
+    heart_score REAL,           -- Was the user's heart in their actions?
+    understanding_score REAL,   -- How thorough was their understanding?
+    progress_score REAL,        -- Was this real progress with tangible outcomes?
+    heart_evaluation TEXT,
+    understanding_evaluation TEXT,
+    progress_evaluation TEXT,
+    project_id INTEGER,         -- Optional link to project
+    FOREIGN KEY (user_id) REFERENCES users(id),
+    FOREIGN KEY (project_id) REFERENCES projects(id)
 );
 
 CREATE TABLE IF NOT EXISTS daily_scores (
@@ -39,6 +48,33 @@ CREATE TABLE IF NOT EXISTS daily_scores (
     date DATE NOT NULL,
     final_score REAL NOT NULL,
     UNIQUE(user_id, date),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    status TEXT DEFAULT 'active',  -- active, paused, completed, abandoned
+    time_invested_minutes INTEGER DEFAULT 0,
+    last_activity TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    progress_percentage REAL DEFAULT 0.0,
+    priority INTEGER DEFAULT 5,  -- 1-10 priority scale
+    estimated_completion_hours REAL,
+    FOREIGN KEY (user_id) REFERENCES users(id),
+    UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS project_sessions (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    notes TEXT,
+    session_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (project_id) REFERENCES projects(id),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 """
@@ -53,6 +89,14 @@ async def init_db():
         # Migration: Add new columns to existing databases
         migrations = [
             "ALTER TABLE users ADD COLUMN cumulative_avg_updated_at DATE",
+            # Multi-prompt evaluation columns
+            "ALTER TABLE commits ADD COLUMN heart_score REAL",
+            "ALTER TABLE commits ADD COLUMN understanding_score REAL",
+            "ALTER TABLE commits ADD COLUMN progress_score REAL",
+            "ALTER TABLE commits ADD COLUMN heart_evaluation TEXT",
+            "ALTER TABLE commits ADD COLUMN understanding_evaluation TEXT",
+            "ALTER TABLE commits ADD COLUMN progress_evaluation TEXT",
+            "ALTER TABLE commits ADD COLUMN project_id INTEGER",
         ]
         for migration in migrations:
             try:
@@ -172,7 +216,7 @@ async def save_score(user_id: int, score_date: date, score: float):
             INSERT INTO daily_scores (user_id, date, final_score)
             VALUES (?, ?, ?)
             """,
-            (user_id, score_date.isoformat(), score, score),
+            (user_id, score_date.isoformat(), score),
         )
         await db.commit()
 
@@ -361,3 +405,263 @@ async def get_users_weekly_activity(days: int = 7) -> dict[int, set[str]]:
             activity[user_id].add(date_str)
 
         return activity
+
+
+# ============================================
+# Project Operations
+# ============================================
+
+async def add_project(
+    user_id: int,
+    name: str,
+    description: Optional[str] = None,
+    priority: int = 5,
+    estimated_hours: Optional[float] = None
+) -> int:
+    """Add a new project for a user."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            """INSERT INTO projects
+               (user_id, name, description, priority, estimated_completion_hours)
+               VALUES (?, ?, ?, ?, ?)""",
+            (user_id, name, description, priority, estimated_hours),
+        )
+        await db.commit()
+        return cursor.lastrowid
+
+
+async def get_project(project_id: int) -> Optional[dict]:
+    """Get project by ID."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_project_by_name(user_id: int, name: str) -> Optional[dict]:
+    """Get project by user ID and name."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM projects WHERE user_id = ? AND name = ?",
+            (user_id, name),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_user_projects(user_id: int, status: Optional[str] = None) -> list[dict]:
+    """Get all projects for a user, optionally filtered by status."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if status:
+            cursor = await db.execute(
+                """SELECT * FROM projects
+                   WHERE user_id = ? AND status = ?
+                   ORDER BY priority DESC, last_activity DESC""",
+                (user_id, status),
+            )
+        else:
+            cursor = await db.execute(
+                """SELECT * FROM projects
+                   WHERE user_id = ?
+                   ORDER BY priority DESC, last_activity DESC""",
+                (user_id,),
+            )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+async def update_project(
+    project_id: int,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    status: Optional[str] = None,
+    priority: Optional[int] = None,
+    progress_percentage: Optional[float] = None,
+    estimated_hours: Optional[float] = None
+) -> bool:
+    """Update project fields."""
+    updates = []
+    values = []
+
+    if name is not None:
+        updates.append("name = ?")
+        values.append(name)
+    if description is not None:
+        updates.append("description = ?")
+        values.append(description)
+    if status is not None:
+        updates.append("status = ?")
+        values.append(status)
+    if priority is not None:
+        updates.append("priority = ?")
+        values.append(priority)
+    if progress_percentage is not None:
+        updates.append("progress_percentage = ?")
+        values.append(progress_percentage)
+    if estimated_hours is not None:
+        updates.append("estimated_completion_hours = ?")
+        values.append(estimated_hours)
+
+    if not updates:
+        return False
+
+    values.append(project_id)
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            f"UPDATE projects SET {', '.join(updates)} WHERE id = ?",
+            values,
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def delete_project(project_id: int) -> bool:
+    """Delete a project."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM projects WHERE id = ?", (project_id,)
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def log_project_session(
+    project_id: int,
+    user_id: int,
+    duration_minutes: int,
+    notes: Optional[str] = None
+) -> int:
+    """Log a work session on a project."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        # Insert session record
+        cursor = await db.execute(
+            """INSERT INTO project_sessions
+               (project_id, user_id, duration_minutes, notes)
+               VALUES (?, ?, ?, ?)""",
+            (project_id, user_id, duration_minutes, notes),
+        )
+        session_id = cursor.lastrowid
+
+        # Update project time invested and last activity
+        await db.execute(
+            """UPDATE projects
+               SET time_invested_minutes = time_invested_minutes + ?,
+                   last_activity = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (duration_minutes, project_id),
+        )
+        await db.commit()
+        return session_id
+
+
+async def get_project_sessions(project_id: int, limit: int = 10) -> list[dict]:
+    """Get recent sessions for a project."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT * FROM project_sessions
+               WHERE project_id = ?
+               ORDER BY session_date DESC
+               LIMIT ?""",
+            (project_id, limit),
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+async def get_user_project_stats(user_id: int) -> dict:
+    """Get aggregated project statistics for a user."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+
+        # Get project counts by status
+        cursor = await db.execute(
+            """SELECT status, COUNT(*) as count
+               FROM projects WHERE user_id = ?
+               GROUP BY status""",
+            (user_id,),
+        )
+        status_counts = {row["status"]: row["count"] for row in await cursor.fetchall()}
+
+        # Get total time invested
+        cursor = await db.execute(
+            """SELECT SUM(time_invested_minutes) as total_minutes
+               FROM projects WHERE user_id = ?""",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+        total_minutes = row["total_minutes"] or 0
+
+        # Get time invested per project (for opportunity cost analysis)
+        cursor = await db.execute(
+            """SELECT name, time_invested_minutes, status, priority
+               FROM projects WHERE user_id = ? AND time_invested_minutes > 0
+               ORDER BY time_invested_minutes DESC""",
+            (user_id,),
+        )
+        time_by_project = [dict(row) for row in await cursor.fetchall()]
+
+        return {
+            "status_counts": status_counts,
+            "total_minutes": total_minutes,
+            "total_hours": round(total_minutes / 60, 1),
+            "time_by_project": time_by_project,
+        }
+
+
+# ============================================
+# Enhanced Commit Operations (Multi-prompt evaluation)
+# ============================================
+
+async def add_commit_with_detailed_scores(
+    user_id: int,
+    content: str,
+    score: float,
+    evaluation: str,
+    heart_score: float,
+    understanding_score: float,
+    progress_score: float,
+    heart_evaluation: str,
+    understanding_evaluation: str,
+    progress_evaluation: str,
+    project_id: Optional[int] = None
+) -> int:
+    """Add a new commit with detailed multi-prompt evaluation scores."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            """INSERT INTO commits
+               (user_id, content, score, evaluation,
+                heart_score, understanding_score, progress_score,
+                heart_evaluation, understanding_evaluation, progress_evaluation,
+                project_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (user_id, content, score, evaluation,
+             heart_score, understanding_score, progress_score,
+             heart_evaluation, understanding_evaluation, progress_evaluation,
+             project_id),
+        )
+        await db.commit()
+        return cursor.lastrowid
+
+
+async def get_detailed_commit_history(user_id: int, days: int = 7) -> list[dict]:
+    """Get commits with detailed scores for the last N days."""
+    since = (utc_today() - timedelta(days=days)).isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT c.*, p.name as project_name
+               FROM commits c
+               LEFT JOIN projects p ON c.project_id = p.id
+               WHERE c.user_id = ? AND date(c.committed_at) >= ?
+               ORDER BY c.id DESC""",
+            (user_id, since),
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]

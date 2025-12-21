@@ -17,10 +17,12 @@ from config import (
     TELEGRAM_BOT_TOKEN,
     SESSION_PATH,
     DATA_DIR,
+    VECTOR_STORE_PATH,
     validate_config,
 )
 import database as db
 from handlers import register_handlers
+from project_handlers import register_project_handlers
 from scheduler import AccountabilityScheduler
 import datetime
 from datetime import date, timedelta
@@ -40,6 +42,7 @@ async def main():
 
     # Ensure data directory exists
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    VECTOR_STORE_PATH.mkdir(parents=True, exist_ok=True)
 
     # Initialize database
     print("Initializing database...")
@@ -59,6 +62,7 @@ async def main():
     # Register command handlers
     print("Registering handlers...")
     register_handlers(client)
+    register_project_handlers(client)
 
     # Initialize and start scheduler
     print("Starting scheduler...")
@@ -71,12 +75,19 @@ async def main():
     print(f"Bot username: @{me.username}")
     print(f"Bot ID: {me.id}")
     print("\nAvailable commands:")
-    print("  /start - Register and see help")
-    print("  /mission <text> - Set mission statement")
-    print("  /commit <text> - Submit daily progress")
-    print("  /score - View today's score")
-    print("  /leaderboard - View weekly rankings")
-    print("  /history - View recent commits")
+    print("  Core:")
+    print("    /start - Register and see help")
+    print("    /mission <text> - Set mission statement")
+    print("    /commit <text> - Submit daily progress (multi-prompt evaluation)")
+    print("    /score - View today's score")
+    print("    /leaderboard - View weekly rankings")
+    print("    /history - View recent commits")
+    print("  Projects:")
+    print("    /project - View project commands")
+    print("    /project add <name> - Add a new project")
+    print("    /project list - View your projects")
+    print("    /project log <name> <minutes> - Log time")
+    print("    /project analyze - AI time allocation analysis")
     print("\nPress Ctrl+C to stop the bot.")
 
     # Run until disconnected
