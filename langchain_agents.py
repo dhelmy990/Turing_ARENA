@@ -23,6 +23,10 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.graph import StateGraph, END
 
 from config import GEMINI_API_KEY, VECTOR_STORE_PATH, HUGGINGFACE_API_KEY
+import os
+
+# Set to True to disable vector store (faster startup, no model download)
+DISABLE_VECTOR_STORE = os.getenv("DISABLE_VECTOR_STORE", "false").lower() == "true"
 
 
 # ============================================
@@ -834,18 +838,28 @@ def store_commit_in_vector_db(
     project_name: Optional[str] = None
 ):
     """Store a commit in the vector database for future context retrieval."""
-    context_store.add_commit_context(
-        user_id=user_id,
-        content=content,
-        evaluation=evaluation,
-        score=score,
-        project_name=project_name
-    )
+    if DISABLE_VECTOR_STORE:
+        return
+    try:
+        context_store.add_commit_context(
+            user_id=user_id,
+            content=content,
+            evaluation=evaluation,
+            score=score,
+            project_name=project_name
+        )
+    except Exception as e:
+        print(f"Vector store error (non-fatal): {e}")
 
 
 def store_mission_in_vector_db(user_id: int, mission: str):
     """Store a mission statement in the vector database."""
-    context_store.add_mission_context(user_id=user_id, mission=mission)
+    if DISABLE_VECTOR_STORE:
+        return
+    try:
+        context_store.add_mission_context(user_id=user_id, mission=mission)
+    except Exception as e:
+        print(f"Vector store error (non-fatal): {e}")
 
 
 def store_project_in_vector_db(
@@ -855,9 +869,14 @@ def store_project_in_vector_db(
     status: str
 ):
     """Store a project in the vector database."""
-    context_store.add_project_context(
-        user_id=user_id,
-        project_name=project_name,
-        description=description or "",
-        status=status
-    )
+    if DISABLE_VECTOR_STORE:
+        return
+    try:
+        context_store.add_project_context(
+            user_id=user_id,
+            project_name=project_name,
+            description=description or "",
+            status=status
+        )
+    except Exception as e:
+        print(f"Vector store error (non-fatal): {e}")
